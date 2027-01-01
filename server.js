@@ -746,7 +746,7 @@ function friendlyDownloadError(error, platform) {
     return "Format video yang diminta tidak tersedia. Coba kualitas lain.";
   }
 
-  if ((error && error.code === "TIMEOUT") || /timeout/i.test(raw)) {
+  if (error && error.code === "TIMEOUT") {
     return "Server kehabisan waktu memproses video. Coba lagi.";
   }
 
@@ -2113,6 +2113,61 @@ app.get(
     res.json(
       result
     );
+  }
+);
+
+
+/* Diagnostik YouTube aman: hanya baris status, tanpa cookies/token. */
+app.get(
+  "/api/diagnostics/youtube",
+  async (req, res) => {
+    const videoId = String(req.query.v || "jNQXAC9IVRw")
+      .replace(/[^A-Za-z0-9_-]/g, "")
+      .slice(0, 20);
+    const url = `https://www.youtube.com/watch?v=${videoId}`;
+    const attempts = [
+      { client: "mweb", useCookies: false, usePot: true },
+      { client: "tv_downgraded", useCookies: true, usePot: false },
+      { client: "android_vr", useCookies: false, usePot: false },
+      { client: "web_embedded", useCookies: false, usePot: true }
+    ];
+    const results = [];
+    for (const attempt of attempts) {
+      const started = Date.now();
+      try {
+        const args = await ytdlpArgs("youtube", attempt.client, attempt);
+        args.push("--dump-single-json", "--skip-download", url);
+        const result = await run("yt-dlp", args, {
+          timeoutMs: 90000,
+          maxOutput: 40 * 1024 * 1024
+        });
+        let title = null;
+        try {
+          const line = result.stdout.split(/\r?\n/).filter(Boolean).pop();
+          title = JSON.parse(line).title || null;
+        } catch {}
+        results.push({
+          ...attempt, ok: true, title,
+          ms: Date.now() - started
+        });
+      } catch (error) {
+        const lines = String(error.stderr || "")
+          .split(/\r?\n/)
+          .filter(line =>
+            /playability|login required|not a bot|HTTP Error|PO Token|Failed to extract|ERROR:|Sign in|unplayable|DRM|format/i.test(line)
+          )
+          .map(line => line.replace(/\s+/g, " ").slice(0, 300))
+          .slice(-12);
+        results.push({
+          ...attempt, ok: false,
+          ms: Date.now() - started,
+          error: friendlyDownloadError(error, "youtube"),
+          diagnostics: lines
+        });
+      }
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: results.some(r => r.ok), videoId, results });
   }
 );
 
