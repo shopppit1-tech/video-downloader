@@ -83,6 +83,7 @@ const downloadQueue = [];
 let activeDownloads = 0;
 let pendingAdmissions = 0;
 let youtubeRateLimitUntil = 0;
+let youtubeProxyBroken = false;
 
 const YOUTUBE_RATE_LIMIT_COOLDOWN_MS =
   1 * 60 * 1000;
@@ -523,10 +524,13 @@ async function ytdlpArgs(
   }
 
   const proxyUrl =
-    platform === "youtube"
-      ? process.env.YOUTUBE_HTTP_PROXY ||
-        process.env.HTTP_PROXY
-      : process.env.HTTP_PROXY;
+    options.useProxy === false ||
+    (platform === "youtube" && youtubeProxyBroken)
+      ? null
+      : platform === "youtube"
+        ? process.env.YOUTUBE_HTTP_PROXY ||
+          process.env.HTTP_PROXY
+        : process.env.HTTP_PROXY;
 
   if (
     proxyUrl
@@ -730,6 +734,10 @@ function friendlyDownloadError(error, platform) {
     return "YouTube meminta verifikasi bot dari server. Cookies YouTube di server kemungkinan kedaluwarsa atau IP server diblokir; coba lagi nanti atau perbarui cookies server.";
   }
 
+  if (/Proxy Authentication Required|Unable to connect to proxy|ProxyError/i.test(raw)) {
+    return "Proxy YouTube di server menolak koneksi (407). Server mencoba jalur langsung; bila masih gagal, perbarui atau hapus proxy di pengaturan server.";
+  }
+
   if (/Private video|This video is private/i.test(raw)) {
     return "Video bersifat pribadi, tidak dapat diunduh.";
   }
@@ -820,7 +828,8 @@ async function youtubeRun(
     { client: "mweb", useCookies: true, usePot: true }
   ];
 
-  for (const attempt of attempts) {
+  for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex++) {
+    const attempt = attempts[attemptIndex];
     const client = attempt.client;
     try {
       console.log(
@@ -885,6 +894,25 @@ async function youtubeRun(
           -8000
         )
       );
+
+      if (
+        !youtubeProxyBroken &&
+        /Proxy Authentication Required|Unable to connect to proxy|ProxyError/i.test(
+          stderr
+        )
+      ) {
+        /*
+         * Proxy di environment server mati/menolak auth (407).
+         * Matikan proxy untuk proses ini dan ulangi percobaan
+         * yang sama lewat jalur langsung.
+         */
+        youtubeProxyBroken = true;
+        console.error(
+          "[YT] proxy menolak koneksi (407), beralih ke jalur langsung tanpa proxy"
+        );
+        attemptIndex--;
+        continue;
+      }
 
       if (
         /HTTP Error 429|Too Many Requests/i.test(
@@ -2167,7 +2195,7 @@ app.get(
       }
     }
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: results.some(r => r.ok), videoId, results });
+    res.json({ ok: results.some(r => r.ok), videoId, youtubeProxyBroken, results });
   }
 );
 
