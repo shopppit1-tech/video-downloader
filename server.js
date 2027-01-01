@@ -722,16 +722,16 @@ function friendlyDownloadError(error, platform) {
   );
 
   if (
-    (error && error.code === "YOUTUBE_RATE_LIMITED") ||
-    /HTTP Error 429|Too Many Requests/i.test(raw)
+    /Sign in to confirm you.?re not a bot|login required|LOGIN_REQUIRED|confirm you.?re not a bot|HTTP Error 403|Failed to extract any player response/i.test(raw)
   ) {
-    return "YouTube sedang membatasi permintaan dari server (429). Tunggu beberapa menit lalu coba lagi.";
+    return "YouTube meminta verifikasi bot dari server. Cookies YouTube di server kemungkinan kedaluwarsa atau IP server diblokir; coba lagi nanti atau perbarui cookies server.";
   }
 
   if (
-    /Sign in to confirm you.?re not a bot|login required|LOGIN_REQUIRED|confirm you.?re not a bot/i.test(raw)
+    (error && error.code === "YOUTUBE_RATE_LIMITED") ||
+    /HTTP Error 429/i.test(raw)
   ) {
-    return "YouTube meminta verifikasi bot dari server. Cookies YouTube di server kemungkinan kedaluwarsa atau IP server diblokir; coba lagi nanti atau perbarui cookies server.";
+    return "YouTube sedang membatasi permintaan dari server (429). Tunggu beberapa menit lalu coba lagi.";
   }
 
   if (/Proxy Authentication Required|Unable to connect to proxy|ProxyError/i.test(raw)) {
@@ -914,26 +914,25 @@ async function youtubeRun(
         continue;
       }
 
-      if (
-        /HTTP Error 429|Too Many Requests/i.test(
-          stderr
-        )
-      ) {
-        youtubeRateLimitUntil =
-          Date.now() +
-          YOUTUBE_RATE_LIMIT_COOLDOWN_MS;
-
-        const rateLimitError =
-          new Error(
-            "YouTube membatasi permintaan dari server (HTTP 429). Percobaan client lain dihentikan; coba lagi setelah sekitar 1 menit."
-          );
-
-        rateLimitError.code =
-          "YOUTUBE_RATE_LIMITED";
-
-        throw rateLimitError;
+      if (/HTTP Error 429/i.test(stderr)) {
+        /*
+         * 429 pada satu client belum tentu berlaku untuk client
+         * lain (mis. tv dengan cookies). Lanjut mencoba; cooldown
+         * dipasang hanya bila semua percobaan gagal.
+         */
+        console.error(
+          `[YT ${mode}] ${client} kena 429, lanjut client berikutnya`
+        );
       }
     }
+  }
+
+  if (
+    lastError &&
+    /HTTP Error 429/i.test(String(lastError.stderr || ""))
+  ) {
+    youtubeRateLimitUntil =
+      Date.now() + YOUTUBE_RATE_LIMIT_COOLDOWN_MS;
   }
 
   const finalError = new Error(
