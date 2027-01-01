@@ -428,8 +428,13 @@ async function setupCookies() {
 
 async function ytdlpArgs(
   platform,
-  client = "mweb"
+  client = "mweb",
+  options = {}
 ) {
+  const useCookies =
+    options.useCookies !== false;
+  const usePot =
+    options.usePot !== false;
   const args = [
     "--no-playlist",
     "--no-warnings",
@@ -465,6 +470,11 @@ async function ytdlpArgs(
 
     args.push(
       "--js-runtimes",
+      "deno"
+    );
+
+    args.push(
+      "--js-runtimes",
       "node"
     );
 
@@ -473,10 +483,12 @@ async function ytdlpArgs(
       "ejs:github"
     );
 
-    args.push(
-      "--extractor-args",
-      `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`
-    );
+    if (usePot) {
+      args.push(
+        "--extractor-args",
+        `youtubepot-bgutilhttp:base_url=${POT_BASE_URL}`
+      );
+    }
 
     args.push(
       "--extractor-args",
@@ -484,12 +496,14 @@ async function ytdlpArgs(
     );
 
     /*
-     * PO Token tidak menggantikan autentikasi cookies.
-     * IP server dapat diminta login oleh YouTube, jadi gunakan
-     * cookies pada mweb maupun fallback client jika tersedia.
+     * Cookies lama/kedaluwarsa dapat tidak cocok dengan PO Token
+     * sesi tamu dan justru memicu pemeriksaan bot. Karena itu
+     * pemanggil memilih eksplisit memakai cookies atau tidak.
      */
     const cookie =
-      await setupCookies();
+      useCookies
+        ? await setupCookies()
+        : null;
 
     if (cookie) {
       args.push(
@@ -695,6 +709,64 @@ function run(
 }
 
 /* =========================================================
+   PESAN ERROR RAMAH
+========================================================= */
+
+function friendlyDownloadError(error, platform) {
+  const raw = String(
+    (error && (error.stderr || error.message)) || ""
+  );
+
+  if (
+    (error && error.code === "YOUTUBE_RATE_LIMITED") ||
+    /HTTP Error 429|Too Many Requests/i.test(raw)
+  ) {
+    return "YouTube sedang membatasi permintaan dari server (429). Tunggu beberapa menit lalu coba lagi.";
+  }
+
+  if (
+    /Sign in to confirm you.?re not a bot|login required|LOGIN_REQUIRED|confirm you.?re not a bot/i.test(raw)
+  ) {
+    return "YouTube meminta verifikasi bot dari server. Cookies YouTube di server kemungkinan kedaluwarsa atau IP server diblokir; coba lagi nanti atau perbarui cookies server.";
+  }
+
+  if (/Private video|This video is private/i.test(raw)) {
+    return "Video bersifat pribadi, tidak dapat diunduh.";
+  }
+
+  if (/Video unavailable|This video is unavailable|removed by the uploader/i.test(raw)) {
+    return "Video tidak tersedia atau sudah dihapus.";
+  }
+
+  if (/age.?restricted|Sign in to confirm your age/i.test(raw)) {
+    return "Video dibatasi usia dan membutuhkan akun YouTube yang terverifikasi.";
+  }
+
+  if (/Requested format is not available|No video formats found/i.test(raw)) {
+    return "Format video yang diminta tidak tersedia. Coba kualitas lain.";
+  }
+
+  if ((error && error.code === "TIMEOUT") || /timeout/i.test(raw)) {
+    return "Server kehabisan waktu memproses video. Coba lagi.";
+  }
+
+  if (platform === "youtube") {
+    return "Video YouTube tidak dapat diproses server saat ini. Coba lagi beberapa menit.";
+  }
+
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .filter(line => !/^\[(debug|youtube|generic)\]/i.test(line))
+    .pop();
+
+  return firstLine
+    ? firstLine.replace(/^ERROR:\s*/i, "").slice(0, 300)
+    : "Download gagal. Coba lagi.";
+}
+
+/* =========================================================
    YOUTUBE FALLBACK
 ========================================================= */
 
@@ -730,25 +802,36 @@ async function youtubeRun(
   }
 
   /*
-   * Coba client utama dengan PO Token dan cookies, lalu fallback
-   * ke web_safari dan web_embedded untuk perbedaan dukungan video.
+   * Urutan percobaan:
+   * 1. mweb + PO Token tanpa cookies (cookies lama yang tidak
+   *    cocok dengan token sesi tamu sering memicu cek bot).
+   * 2. tv_downgraded + cookies (client TV untuk akun login).
+   * 3. android_vr tanpa cookies/PO Token.
+   * 4. web_embedded tanpa cookies.
+   * 5. web_safari + PO Token tanpa cookies.
+   * 6. mweb + cookies + PO Token sebagai upaya terakhir.
    */
-  for (
-    const client of [
-      "mweb",
-      "web_safari",
-      "web_embedded"
-    ]
-  ) {
+  const attempts = [
+    { client: "mweb", useCookies: false, usePot: true },
+    { client: "tv_downgraded", useCookies: true, usePot: false },
+    { client: "android_vr", useCookies: false, usePot: false },
+    { client: "web_embedded", useCookies: false, usePot: true },
+    { client: "web_safari", useCookies: false, usePot: true },
+    { client: "mweb", useCookies: true, usePot: true }
+  ];
+
+  for (const attempt of attempts) {
+    const client = attempt.client;
     try {
       console.log(
-        `[YT ${mode}] mencoba client: ${client}`
+        `[YT ${mode}] mencoba client: ${client} cookies=${attempt.useCookies} pot=${attempt.usePot}`
       );
 
       const args =
         await ytdlpArgs(
           "youtube",
-          client
+          client,
+          attempt
         );
 
       args.push(
@@ -804,7 +887,7 @@ async function youtubeRun(
       );
 
       if (
-        /HTTP Error 429:\s*Too Many Requests/i.test(
+        /HTTP Error 429|Too Many Requests/i.test(
           stderr
         )
       ) {
@@ -825,12 +908,12 @@ async function youtubeRun(
     }
   }
 
-  throw (
-    lastError ||
-    new Error(
-      "YouTube gagal diproses."
-    )
+  const finalError = new Error(
+    friendlyDownloadError(lastError, "youtube")
   );
+  finalError.stderr = lastError ? lastError.stderr : "";
+  finalError.cause = lastError;
+  throw finalError;
 }
 
 /* =========================================================
@@ -2090,10 +2173,13 @@ app.post(
             : 400
         )
         .json({
-          error:
-            error.code === "YOUTUBE_RATE_LIMITED"
-              ? error.message
-              : "Informasi video tidak dapat diambil."
+          error: friendlyDownloadError(
+            error,
+            req.body && req.body.url &&
+              /youtube|youtu\.be/i.test(String(req.body.url))
+              ? "youtube"
+              : null
+          )
         });
     }
   }
@@ -2436,17 +2522,10 @@ async function processDownloadJob(
     job.finishedAt =
       Date.now();
 
-    job.error =
-      (
-        video.platform === "youtube"
-          ? error.message ||
-            "Video YouTube tidak dapat diproses."
-          : error.stderr ||
-            error.message ||
-            "Download gagal."
-      ).slice(
-        -10000
-      );
+    job.error = friendlyDownloadError(
+      error,
+      job.platform
+    );
 
     console.error(
       `[FAILED] ${job.id}`
@@ -2893,7 +2972,7 @@ async function startup() {
   );
 
   console.log(
-    "YouTube clients: mweb -> web_safari -> web_embedded"
+    "YouTube clients: mweb(no cookies+POT) -> tv_downgraded(cookies) -> android_vr -> web_embedded -> web_safari -> mweb(cookies+POT)"
   );
 
   console.log(
